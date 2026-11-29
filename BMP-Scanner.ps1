@@ -48,6 +48,7 @@ param(
     [int]   $TippVerzoegerungMs = 2500, # danach noch warten, bis das Eingabefeld der Seite da ist
     [bool]  $EnterNachGeburtsdatum = $false, # nach dem Geburtsdatum Enter senden
     [string]$RadiologieOrdner = "$env:USERPROFILE\Radiologie", # dort abgelegte Zugangsschreiben jede Minute abarbeiten
+    [int]   $SperrfristMinuten = 60,   # Helios: Hinweis, wenn der Code in dieser Zeit schon benutzt wurde (Sperre durch offenen Download, max. ca. 1 h)
     [string]$GemeinsamerOrdner = "U:\Programmierung\BMP-Scanner" # Netzfassung (NVerb startet eine Kopie aus %APPDATA%): genutzte Codes, Ersatz fuer radiologie_lesen.py
 )
 
@@ -288,15 +289,15 @@ function Tippe-Text([string]$text, [bool]$enter = $EnterNachKurzcode) {
 $Portale = @(
     @{ Muster = '^https?://[^/]*\.mray\.app/';                 Format = 'ddMMyy';     Titel = 'mRay' },
     @{ Muster = '^https?://([^/]*\.)?easyradiology\.(net|de)/'; Format = 'dd.MM.yyyy'; Titel = 'easyRadiology' },
-    # Helios: Code ist nach einer Anmeldung offenbar verbraucht/gesperrt (laut linux1) -> Einmalig
-    @{ Muster = '^https?://bilder\.helios-gesundheit\.de/';    Format = 'dd.MM.yyyy'; Titel = ''; Einmalig = $true },
+    # Helios: Code gesperrt, solange ein angeforderter Download nicht abgeholt ist (laut linux1, hoechstens ca. 1 h) -> Hinweis
+    @{ Muster = '^https?://bilder\.helios-gesundheit\.de/';    Format = 'dd.MM.yyyy'; Titel = ''; Sperrfrist = $true },
     # Phoenix-PACS: Token-Link fuehrt direkt zur Geburtsdatumsabfrage (laut linux1)
     @{ Muster = '^https?://[^/]+/pacs/token/';                 Format = 'dd.MM.yyyy'; Titel = '' },
     # RZM portal4med: drei Auswahllisten Tag/Monat/Jahr ohne fuehrende Null (laut linux1, hier ungetestet)
     @{ Muster = 'medavisaccess=';                              Format = 'd.M.yyyy';   Titel = ''; Felder = $true }
 )
 $Browser = @('firefox', 'msedge', 'chrome', 'brave', 'opera', 'iexplore')
-# schon benutzte Einmal-Codes, fuer alle PCs gemeinsam; nur SHA-1 des Codes, nicht der Code selbst
+# Nutzungen von Codes mit Sperrfrist, fuer alle PCs und linux1 gemeinsam; nur SHA-1 des Codes, nicht der Code selbst
 $GenutzteCodesDatei = Join-Path $(if (Test-Path -LiteralPath $GemeinsamerOrdner) { $GemeinsamerOrdner } else { $PSScriptRoot }) "genutzte-codes.txt"
 
 function Code-Schluessel([string]$url) {
@@ -307,13 +308,18 @@ function Code-Schluessel([string]$url) {
 }
 
 function Code-SchonGenutzt([string]$schluessel) {
-    # Datum der ersten Nutzung oder $null; Zeilen: "SCHLUESSEL<Tab>JJJJ-MM-TT HH:mm<Tab>PC"
+    # letzte Nutzung als @{Zeit=[datetime]; PC=...} oder $null; Zeilen: "SCHLUESSEL<Tab>JJJJ-MM-TT HH:mm<Tab>PC"
+    # (auch linux1 haengt dort nach jeder Helios-Anmeldung an)
     if (-not (Test-Path -LiteralPath $GenutzteCodesDatei)) { return $null }
+    $letzte = $null
     foreach ($z in [IO.File]::ReadAllLines($GenutzteCodesDatei)) {
         $t = $z.Split("`t")
-        if ($t[0] -eq $schluessel) { return "$($t[1]) an $($t[2])" }
+        if ($t.Count -lt 2 -or $t[0] -ne $schluessel) { continue }
+        $zeit = [datetime]::MinValue
+        if (-not [datetime]::TryParseExact($t[1].Trim(), 'yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$zeit)) { continue }
+        if (-not $letzte -or $zeit -gt $letzte.Zeit) { $letzte = @{ Zeit = $zeit; PC = $(if ($t.Count -ge 3) { $t[2].Trim() } else { "?" }) } }
     }
-    return $null
+    return $letzte
 }
 
 function Code-Merken([string]$schluessel) {
@@ -532,12 +538,13 @@ function Oeffne-Portal([string]$url, [bool]$patAusMO = $true, $pat = $null) {
     }
     $script:letzteUrl = $url; $script:letzteUrlZeit = Get-Date
     $portal = $Portale | Where-Object { $url -match $_.Muster } | Select-Object -First 1
-    $schonGenutzt = $null
-    if ($portal -and $portal.Einmalig) {
+    $kuerzlich = $null   # letzte Nutzung innerhalb der Sperrfrist (nur fuer einen Hinweis, getippt wird trotzdem)
+    if ($portal -and $portal.Sperrfrist) {
         try {
             $schl = Code-Schluessel $url
-            $schonGenutzt = Code-SchonGenutzt $schl
-            if (-not $schonGenutzt) { Code-Merken $schl }
+            $letzte = Code-SchonGenutzt $schl
+            if ($letzte -and ((Get-Date) - $letzte.Zeit).TotalMinutes -lt $SperrfristMinuten) { $kuerzlich = $letzte }
+            Code-Merken $schl
         } catch { Log "Hinweis: Liste genutzter Codes nicht lesbar ($($_.Exception.Message))" }
     }
     if ($patAusMO) {
@@ -560,10 +567,10 @@ function Oeffne-Portal([string]$url, [bool]$patAusMO = $true, $pat = $null) {
     try { Set-Clipboard -Value $geb } catch {}
     Log "Patient $($pat.Id) $($pat.Name), geb. $('{0:dd.MM.yyyy}' -f $pat.Geb) ($($pat.Quelle)) - in der Zwischenablage: $geb"
     if (-not $portal) { Log "Unbekanntes Portal: nicht eingetippt, ggf. mit Strg+V einfuegen."; return }
-    if ($schonGenutzt) {
-        [console]::Beep(500, 300); [console]::Beep(500, 300)
-        Log "ACHTUNG: Dieser Code wurde schon am $schonGenutzt geoeffnet und ist danach oft gesperrt - nicht eingetippt. Nur bei Bedarf selbst mit Strg+V einfuegen."
-        return
+    if ($kuerzlich) {
+        # laut linux1: gesperrt nur, solange ein angeforderter Download nicht abgeholt wurde (hoechstens ca. 1 h);
+        # dann zeigt Helios "Access Denied" statt des Eingabefelds und das Tippen geht ins Leere
+        Log ("Hinweis: Code schon um {0:HH:mm} ({1}) benutzt. Zeigt Helios 'Access Denied', wartet dort noch ein nicht abgeholter Download - ab etwa {2:HH:mm} erneut scannen." -f $kuerzlich.Zeit, $kuerzlich.PC, $kuerzlich.Zeit.AddMinutes($SperrfristMinuten))
     }
     if (-not $script:FensterOk) { return }
 
