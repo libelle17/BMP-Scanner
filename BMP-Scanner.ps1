@@ -8,6 +8,18 @@
 #      und zusaetzlich in die Zwischenablage gelegt. Ist P: nicht verbunden,
 #      ueber \\linux1\daten\Patientendokumente\BMP (derselbe Ordner),
 #      erst wenn beides scheitert in Dokumente\BMP.
+#  - QR-Code mit Internetadresse (Radiologie-Zugangscode, z. B. https://rad-dah.mray.app/XXXXXXXX):
+#      die Seite wird im Standardbrowser geoeffnet. Ist in Medical Office ein Patient offen
+#      (verstecktes MO-Fenster "Erinnerung - [Pat_id] Name, Vorname, Geburtsdatum (Alter)"),
+#      wird sein Geburtsdatum aus medoff.patstamm (wser:2020) geholt, in die Zwischenablage gelegt
+#      und bei bekannten Portalen (mRay: TTMMJJ, easyRadiology/Helios: TT.MM.JJJJ) eingetippt,
+#      sobald der Browser mit der geladenen Seite vorne ist.
+#  - Zugangsschreiben (PDF oder Bild) in %userprofile%\Radiologie: jede Minute wird jede neue Datei
+#      gelesen (radiologie_lesen.py: QR-Codes und Text), der Patient ueber Vor- und Nachname aus
+#      patstamm im Dateinamen bzw. im PDF-Text gesucht (Geburtsdatum im Text grenzt ein), die
+#      Portalseite(n) wie beim Scannen geoeffnet und die Datei nach Radiologie\erledigt verschoben.
+#      Getippt wird nur bei genau einem passenden Patienten; widersprechen sich Dateiname und
+#      PDF-Inhalt, wird nichts getippt.
 #  - Alle anderen (kurzen) Barcodes, z. B. PZN auf Packungen:
 #      werden wie bisher in das aktive Fenster "getippt".
 #
@@ -27,7 +39,16 @@ param(
     [string]$Netzordner = "\\linux1\daten\Patientendokumente\BMP", # derselbe Ordner ohne Laufwerksbuchstaben, falls P: (noch) nicht verbunden ist
     [bool]  $KurzcodesTippen = $true, # andere Barcodes ins aktive Fenster tippen
     [bool]  $EnterNachKurzcode = $true, # danach Enter senden (wie vorher im Tastaturmodus)
-    [int]   $AltNachMinuten = 15       # XML-Dateien in $Ordner, die aelter sind, nach $Ordner\alt verschieben
+    [int]   $AltNachMinuten = 15,      # XML-Dateien in $Ordner, die aelter sind, nach $Ordner\alt verschieben
+    [string]$MoZugangIni = "U:\Programmierung\Dateilesen\Zugang.ini", # Abschnitt [medoff] uid/pwd
+    [string]$MoServer  = "wser",
+    [int]   $MoPort    = 2020,
+    [string]$PortalBrowser = "firefox", # Browser fuer die Portale (firefox, msedge, chrome; leer = Standardbrowser)
+    [int]   $PortalWarteSekunden = 45, # so lange auf das Browserfenster mit der Portalseite warten (Kaltstart dauert)
+    [int]   $TippVerzoegerungMs = 2500, # danach noch warten, bis das Eingabefeld der Seite da ist
+    [bool]  $EnterNachGeburtsdatum = $false, # nach dem Geburtsdatum Enter senden
+    [string]$RadiologieOrdner = "$env:USERPROFILE\Radiologie", # dort abgelegte Zugangsschreiben jede Minute abarbeiten
+    [string]$GemeinsamerOrdner = "U:\Programmierung\BMP-Scanner" # Netzfassung (NVerb startet eine Kopie aus %APPDATA%): genutzte Codes, Ersatz fuer radiologie_lesen.py
 )
 
 $ErrorActionPreference = "Stop"
@@ -250,15 +271,580 @@ function Aufraeumen {
     } catch {}
 }
 
-function Tippe-Text([string]$text) {
+function Tippe-Text([string]$text, [bool]$enter = $EnterNachKurzcode) {
     # Sonderzeichen fuer SendKeys maskieren
     $sb = New-Object System.Text.StringBuilder
     foreach ($ch in $text.ToCharArray()) {
         if ('+^%~(){}[]'.Contains([string]$ch)) { [void]$sb.Append('{' + $ch + '}') }
         else { [void]$sb.Append($ch) }
     }
-    if ($EnterNachKurzcode) { [void]$sb.Append('{ENTER}') }
+    if ($enter) { [void]$sb.Append('{ENTER}') }
     [System.Windows.Forms.SendKeys]::SendWait($sb.ToString())
+}
+
+# ------------------- Radiologie-Portale (QR-Code mit Internetadresse) -------------------
+# Format = wie das Portal das Geburtsdatum erwartet; Titel = Teil des Seitentitels (leer = egal).
+# Portale, die hier fehlen, werden nur geoeffnet (Geburtsdatum liegt trotzdem in der Zwischenablage).
+$Portale = @(
+    @{ Muster = '^https?://[^/]*\.mray\.app/';                 Format = 'ddMMyy';     Titel = 'mRay' },
+    @{ Muster = '^https?://([^/]*\.)?easyradiology\.(net|de)/'; Format = 'dd.MM.yyyy'; Titel = 'easyRadiology' },
+    # Helios: Code ist nach einer Anmeldung offenbar verbraucht/gesperrt (laut linux1) -> Einmalig
+    @{ Muster = '^https?://bilder\.helios-gesundheit\.de/';    Format = 'dd.MM.yyyy'; Titel = ''; Einmalig = $true },
+    # Phoenix-PACS: Token-Link fuehrt direkt zur Geburtsdatumsabfrage (laut linux1)
+    @{ Muster = '^https?://[^/]+/pacs/token/';                 Format = 'dd.MM.yyyy'; Titel = '' },
+    # RZM portal4med: drei Auswahllisten Tag/Monat/Jahr ohne fuehrende Null (laut linux1, hier ungetestet)
+    @{ Muster = 'medavisaccess=';                              Format = 'd.M.yyyy';   Titel = ''; Felder = $true }
+)
+$Browser = @('firefox', 'msedge', 'chrome', 'brave', 'opera', 'iexplore')
+# schon benutzte Einmal-Codes, fuer alle PCs gemeinsam; nur SHA-1 des Codes, nicht der Code selbst
+$GenutzteCodesDatei = Join-Path $(if (Test-Path -LiteralPath $GemeinsamerOrdner) { $GemeinsamerOrdner } else { $PSScriptRoot }) "genutzte-codes.txt"
+
+function Code-Schluessel([string]$url) {
+    # SHA-1 des token=-Werts (sonst der ganzen Adresse)
+    $s = if ($url -match '[?&]token=([^&#]+)') { $Matches[1] } else { $url }
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($s))).Replace("-", "") } finally { $sha.Dispose() }
+}
+
+function Code-SchonGenutzt([string]$schluessel) {
+    # Datum der ersten Nutzung oder $null; Zeilen: "SCHLUESSEL<Tab>JJJJ-MM-TT HH:mm<Tab>PC"
+    if (-not (Test-Path -LiteralPath $GenutzteCodesDatei)) { return $null }
+    foreach ($z in [IO.File]::ReadAllLines($GenutzteCodesDatei)) {
+        $t = $z.Split("`t")
+        if ($t[0] -eq $schluessel) { return "$($t[1]) an $($t[2])" }
+    }
+    return $null
+}
+
+function Code-Merken([string]$schluessel) {
+    try { [IO.File]::AppendAllText($GenutzteCodesDatei, ("{0}`t{1:yyyy-MM-dd HH:mm}`t{2}`r`n" -f $schluessel, (Get-Date), $env:COMPUTERNAME)) }
+    catch { Log "Hinweis: $GenutzteCodesDatei nicht beschreibbar ($($_.Exception.Message))" }
+}
+
+$script:FensterOk = $false
+try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public static class BmpWin {
+    public delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool an);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    public static string Titel(IntPtr h) { StringBuilder t = new StringBuilder(512); GetWindowText(h, t, 512); return t.ToString(); }
+    public static uint ProzessId(IntPtr h) { uint p; GetWindowThreadProcessId(h, out p); return p; }
+    // sichtbare Hauptfenster (ohne Besitzer, mit Titel) der angegebenen Prozesse
+    public static List<IntPtr> Hauptfenster(uint[] pids) {
+        List<IntPtr> r = new List<IntPtr>();
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            if (!IsWindowVisible(h) || GetWindow(h, 4) != IntPtr.Zero) return true;   // GW_OWNER
+            uint p; GetWindowThreadProcessId(h, out p);
+            if (Array.IndexOf(pids, p) >= 0 && Titel(h).Length > 0) r.Add(h);
+            return true;
+        }, IntPtr.Zero);
+        return r;
+    }
+    // Fenster gegen die Vordergrundsperre von Windows nach vorne holen
+    public static bool NachVorne(IntPtr h) {
+        if (IsIconic(h)) ShowWindow(h, 9);   // SW_RESTORE
+        uint ich = GetCurrentThreadId(), p;
+        for (int i = 0; i < 5; i++) {
+            if (GetForegroundWindow() == h) return true;
+            uint vg = GetWindowThreadProcessId(GetForegroundWindow(), out p);
+            keybd_event(0x87, 0, 0, UIntPtr.Zero); keybd_event(0x87, 0, 2, UIntPtr.Zero);   // F24 (unbelegt): letzte Eingabe kommt von uns, hebt die Sperre auf
+            if (vg != 0 && vg != ich) AttachThreadInput(ich, vg, true);
+            BringWindowToTop(h); SetForegroundWindow(h);
+            if (vg != 0 && vg != ich) AttachThreadInput(ich, vg, false);
+            System.Threading.Thread.Sleep(200);
+        }
+        return GetForegroundWindow() == h;
+    }
+    // Titel aller Fenster einer Klasse (auch versteckte), z. B. TFrmErinnerung von Medical Office
+    public static List<string> TitelDerKlasse(string klasse) {
+        List<string> r = new List<string>();
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            StringBuilder k = new StringBuilder(64);
+            if (GetClassName(h, k, 64) > 0 && k.ToString() == klasse) r.Add(Titel(h));
+            return true;
+        }, IntPtr.Zero);
+        return r;
+    }
+}
+"@
+    $script:FensterOk = $true
+} catch { Log "Hinweis: Fensterabfrage nicht moeglich, Geburtsdatum wird nicht eingetippt ($($_.Exception.Message))" }
+
+function MO-Zugang {
+    # [medoff] uid=... pwd=... aus Zugang.ini (wie dateilese / diagnosen_nach_medoffs.py)
+    $z = @{}; $abschnitt = ""
+    foreach ($l in (Get-Content -LiteralPath $MoZugangIni -Encoding Default -ErrorAction Stop)) {
+        if ($l -match '^\s*\[(.+?)\]') { $abschnitt = $Matches[1].ToLower(); continue }
+        if ($abschnitt -eq "medoff" -and $l -match '^\s*([^=;#]+?)\s*=\s*(.*)$') { $z[$Matches[1].Trim().ToLower()] = $Matches[2].Trim() }
+    }
+    return $z
+}
+
+function MO-Verbindung {
+    # offene ODBC-Verbindung zu medoff (Aufrufer schliesst sie); probiert die ueblichen MySQL-Treiber
+    $z = MO-Zugang
+    $treiber = @("MySQL ODBC 8.0 Unicode Driver", "MySQL ODBC 5.3 Unicode Driver", "MySQL ODBC 8.0 ANSI Driver",
+                 "MySQL ODBC 5.3 ANSI Driver", "MariaDB ODBC 3.1 Driver")
+    if ($script:MoTreiber) { $treiber = @($script:MoTreiber) + $treiber }
+    foreach ($tr in $treiber) {
+        $c = New-Object System.Data.Odbc.OdbcConnection ("DRIVER={$tr};server=$MoServer;port=$MoPort;database=medoff;uid=$($z['uid']);pwd=$($z['pwd']);option=0;")
+        $c.ConnectionTimeout = 3
+        try { $c.Open(); $script:MoTreiber = $tr; return $c } catch { $c.Dispose() }   # Treiber fehlt oder Server nicht erreichbar
+    }
+    throw "keine Verbindung zu medoff auf ${MoServer}:$MoPort"
+}
+
+function MO-Datum([string]$s) {
+    # FGeburtsdatum "JJJJMMTT" -> [datetime] oder $null
+    if ($s -match '^(\d{4})(\d{2})(\d{2})$') { try { return (Get-Date -Year $Matches[1] -Month $Matches[2] -Day $Matches[3]).Date } catch {} }
+    return $null
+}
+
+function MO-Geburtsdatum([int]$patId) {
+    # liefert @{Geb=[datetime]; Name="..."} aus medoff.patstamm, sonst $null
+    $c = MO-Verbindung
+    try {
+        $cmd = $c.CreateCommand()
+        $cmd.CommandText = "SELECT FGeburtsdatum, FNachname, FVorname FROM patstamm WHERE FSurogat=?"
+        [void]$cmd.Parameters.AddWithValue("id", $patId)
+        $r = $cmd.ExecuteReader()
+        if ($r.Read()) {
+            $geb = MO-Datum "$($r.GetValue(0))"
+            if ($geb) { return @{ Geb = $geb; Name = "$($r.GetValue(1)), $($r.GetValue(2))" } }
+        }
+        return $null
+    } finally { $c.Close(); $c.Dispose() }
+}
+
+function MO-OffeneId {
+    # Pat_id des in Medical Office offenen Patienten (s. MO-OffenerPatient), 0 = keiner/unklar
+    if (-not $script:FensterOk) { return 0 }
+    $ids = @([BmpWin]::TitelDerKlasse("TFrmErinnerung") | Where-Object { $_ -match '\[(\d+)\]' } | ForEach-Object { [int]([regex]::Match($_, '\[(\d+)\]').Groups[1].Value) } | Select-Object -Unique)
+    if ($ids.Count -eq 1) { return $ids[0] }
+    return 0
+}
+
+function MO-OffenerPatient {
+    # Patient, der in Medical Office gerade offen ist (wie MOOffenePatId in dateilese, Maus.bas):
+    # verstecktes Fenster "Erinnerung - [<Pat_id>] Name, Vorname, TT.MM.JJJJ (Alter)", Klasse TFrmErinnerung.
+    # Rueckgabe @{Id; Name; Geb; Quelle} oder $null (kein oder kein eindeutiger Patient)
+    if (-not $script:FensterOk) { return $null }
+    $pats = @{}
+    foreach ($t in [BmpWin]::TitelDerKlasse("TFrmErinnerung")) {
+        if ($t -match '\[(\d+)\]\s*(.*)$') { $pats[[int]$Matches[1]] = $Matches[2] }
+    }
+    if ($pats.Count -eq 0) { Log "In Medical Office ist kein Patient offen."; return $null }
+    if ($pats.Count -gt 1) { Log "In Medical Office sind mehrere Patienten offen ($($pats.Keys -join ', ')) - Geburtsdatum unklar."; return $null }
+    $id = @($pats.Keys)[0]; $rest = $pats[$id]
+    $p = @{ Id = $id; Name = ($rest -replace ',?\s*\d{1,2}\.\d{1,2}\.\d{4}.*$', '').Trim(); Geb = $null; Quelle = "MO-Fenster" }
+    if ($rest -match '(\d{1,2})\.(\d{1,2})\.(\d{4})') { try { $p.Geb = (Get-Date -Year $Matches[3] -Month $Matches[2] -Day $Matches[1]).Date } catch {} }
+    # patstamm ist aktueller als der Fenstertitel
+    try {
+        $db = MO-Geburtsdatum $id
+        if ($db) {
+            if ($p.Geb -and $p.Geb -ne $db.Geb) { Log "Hinweis: Geburtsdatum im MO-Fenster ($('{0:dd.MM.yyyy}' -f $p.Geb)) weicht von patstamm ab, nehme patstamm." }
+            $p.Geb = $db.Geb; $p.Name = $db.Name; $p.Quelle = "patstamm"
+        }
+    } catch { Log "Hinweis: patstamm nicht lesbar ($($_.Exception.Message)), nehme Geburtsdatum aus dem MO-Fenster." }
+    if (-not $p.Geb) { Log "Geburtsdatum von Pat. $id nicht gefunden."; return $null }
+    return $p
+}
+
+function Browser-Exe {
+    # Pfad zu $PortalBrowser, $null = Standardbrowser verwenden
+    if ([string]::IsNullOrEmpty($PortalBrowser)) { return $null }
+    # ProgramW6432 = echtes "C:\Program Files" auch im 32-bit-PowerShell (dort zeigt ProgramFiles auf x86)
+    $pf64 = if ($env:ProgramW6432) { $env:ProgramW6432 } else { $env:ProgramFiles }
+    $pf32 = ${env:ProgramFiles(x86)}
+    $kandidaten = @{
+        firefox = @("$pf64\Mozilla Firefox\firefox.exe", "$pf32\Mozilla Firefox\firefox.exe")
+        msedge  = @("$pf32\Microsoft\Edge\Application\msedge.exe", "$pf64\Microsoft\Edge\Application\msedge.exe")
+        chrome  = @("$pf64\Google\Chrome\Application\chrome.exe", "$pf32\Google\Chrome\Application\chrome.exe")
+    }[$PortalBrowser.ToLower()]
+    foreach ($k in @($kandidaten)) { if ($k -and (Test-Path -LiteralPath $k)) { return $k } }
+    return $null
+}
+
+function Browserfenster {
+    # @{ Handle = Titel } aller sichtbaren Browser-Hauptfenster
+    # nur der gewaehlte Browser, sonst koennte ein altes Portalfenster in einem anderen Browser gelten
+    $namen = if (Browser-Exe) { @($PortalBrowser) } else { $Browser }
+    $pids = [uint32[]]@(Get-Process -Name $namen -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
+    $r = @{}
+    if ($pids.Count -gt 0) { foreach ($h in [BmpWin]::Hauptfenster($pids)) { $r[$h] = [BmpWin]::Titel($h) } }
+    return $r
+}
+
+function Warte-AufBrowser([string]$titel, [hashtable]$vorher) {
+    # sucht das Browserfenster mit der neuen Portalseite: Titel enthaelt $titel (bei leerem $titel:
+    # Titel hat sich seit $vorher geaendert), aendert sich 1 s nicht mehr (Seite geladen);
+    # holt es nach vorne. Rueckgabe Fensterhandle oder 0
+    $ende = (Get-Date).AddSeconds($PortalWarteSekunden)
+    Start-Sleep -Milliseconds 1500   # sonst gilt evtl. noch der alte Tab
+    $kand = [IntPtr]::Zero; $letzter = $null; $seit = Get-Date
+    while ((Get-Date) -lt $ende) {
+        $fenster = Browserfenster
+        # das Fenster im Vordergrund zuerst pruefen, falls der Browser schon vorne ist
+        $vg = [BmpWin]::GetForegroundWindow()
+        $reihe = @($fenster.Keys | Sort-Object { if ($_ -eq $vg) { 0 } else { 1 } })
+        $h = [IntPtr]::Zero
+        foreach ($f in $reihe) {
+            $t = $fenster[$f]
+            if ($t -match 'Neuer Tab|New Tab|Startseite|Laden|Loading') { continue }
+            if ($titel -ne "") { if ($t -like "*$titel*") { $h = $f; break } }
+            elseif (-not $vorher.ContainsKey($f) -or $vorher[$f] -ne $t) { $h = $f; break }
+        }
+        if ($h -ne [IntPtr]::Zero) {
+            $t = $fenster[$h]
+            if ($h -ne $kand -or $t -ne $letzter) { $kand = $h; $letzter = $t; $seit = Get-Date }
+            elseif (((Get-Date) - $seit).TotalMilliseconds -ge 1000) {
+                if ([BmpWin]::NachVorne($h)) { return $h }
+                Log "Browserfenster laesst sich nicht nach vorne holen."; return [IntPtr]::Zero
+            }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    return [IntPtr]::Zero
+}
+
+function Oeffne-Portal([string]$url, [bool]$patAusMO = $true, $pat = $null) {
+    # $patAusMO: Patient = der in Medical Office offene (Scanner); sonst $pat (aus einer Datei, evtl. $null)
+    # denselben Code nicht mehrfach oeffnen (z. B. Scanner im Staender)
+    if ($url -eq $script:letzteUrl -and ((Get-Date) - $script:letzteUrlZeit).TotalSeconds -lt 10) {
+        Log "Gleicher QR-Code erneut gelesen - ignoriert."; return
+    }
+    $script:letzteUrl = $url; $script:letzteUrlZeit = Get-Date
+    $portal = $Portale | Where-Object { $url -match $_.Muster } | Select-Object -First 1
+    $schonGenutzt = $null
+    if ($portal -and $portal.Einmalig) {
+        try {
+            $schl = Code-Schluessel $url
+            $schonGenutzt = Code-SchonGenutzt $schl
+            if (-not $schonGenutzt) { Code-Merken $schl }
+        } catch { Log "Hinweis: Liste genutzter Codes nicht lesbar ($($_.Exception.Message))" }
+    }
+    if ($patAusMO) {
+        try { $pat = MO-OffenerPatient } catch { Log "Hinweis: Patient aus MO nicht ermittelbar ($($_.Exception.Message))" }
+    }
+
+    $vorher = @{}
+    if ($script:FensterOk) { try { $vorher = Browserfenster } catch {} }
+    $exe = Browser-Exe
+    if ($exe) {
+        $arg = if ($PortalBrowser -eq "firefox") { @("-new-tab", $url) } else { @($url) }
+        Start-Process -FilePath $exe -ArgumentList $arg
+    } else { Start-Process $url }
+    [console]::Beep(1000, 100)
+    Log "Portal geoeffnet: $url"
+    if (-not $pat) { [console]::Beep(500, 300); Log "Geburtsdatum bitte selbst eingeben."; return }
+
+    $fmt = if ($portal) { $portal.Format } else { 'ddMMyy' }
+    $geb = $pat.Geb.ToString($fmt)
+    try { Set-Clipboard -Value $geb } catch {}
+    Log "Patient $($pat.Id) $($pat.Name), geb. $('{0:dd.MM.yyyy}' -f $pat.Geb) ($($pat.Quelle)) - in der Zwischenablage: $geb"
+    if (-not $portal) { Log "Unbekanntes Portal: nicht eingetippt, ggf. mit Strg+V einfuegen."; return }
+    if ($schonGenutzt) {
+        [console]::Beep(500, 300); [console]::Beep(500, 300)
+        Log "ACHTUNG: Dieser Code wurde schon am $schonGenutzt geoeffnet und ist danach oft gesperrt - nicht eingetippt. Nur bei Bedarf selbst mit Strg+V einfuegen."
+        return
+    }
+    if (-not $script:FensterOk) { return }
+
+    $h = Warte-AufBrowser $portal.Titel $vorher
+    if ($h -eq [IntPtr]::Zero) { [console]::Beep(500, 300); Log "Browser mit der Portalseite nicht gefunden - nicht eingetippt, ggf. mit Strg+V einfuegen."; return }
+    Start-Sleep -Milliseconds $TippVerzoegerungMs
+    # falls zwischendurch ein anderes Fenster nach vorne kam, noch einmal holen
+    if ([BmpWin]::GetForegroundWindow() -ne $h -and -not [BmpWin]::NachVorne($h)) {
+        [console]::Beep(500, 300); Log "Anderes Fenster vorne - nicht eingetippt, ggf. mit Strg+V einfuegen."; return
+    }
+    if ($portal.Felder) {
+        # Auswahllisten: Tag, Tab, Monat, Tab, Jahr (Firefox waehlt per Tipp-Suche)
+        $teile = $geb.Split('.')
+        for ($i = 0; $i -lt $teile.Count; $i++) {
+            if ($i -gt 0) { [System.Windows.Forms.SendKeys]::SendWait('{TAB}'); Start-Sleep -Milliseconds 300 }
+            Tippe-Text $teile[$i] $false
+            Start-Sleep -Milliseconds 300
+        }
+        if ($EnterNachGeburtsdatum) { [System.Windows.Forms.SendKeys]::SendWait('{ENTER}') }
+    } else { Tippe-Text $geb $EnterNachGeburtsdatum }
+    [console]::Beep(1400, 100)
+    Log "Geburtsdatum eingetippt."
+}
+
+# ------------------- Zugangsschreiben im Ordner %userprofile%\Radiologie -------------------
+$DokOrdner = "P:\dok"   # Patientendokumente, Unterordner = Pat_id (FSurogat)
+$ZugangsMuster = @(   # Adressen, die wirklich zu Bildern/Befunden fuehren (nicht Hilfe- oder Startseiten)
+    '\.mray\.app/[A-Za-z0-9]{6,}',
+    'easyradiology\.(net|de)/(ViewCode/|ViewExam#|[^/]+#)',
+    'easyradiology\.(net|de)/wallet/',
+    'helios-gesundheit\.de/.*token=',
+    'medavisaccess=',
+    '/pacs/token/'
+)
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Text;
+using System.Globalization;
+using System.Collections.Generic;
+public class BmpPat {
+    public int Id; public string[] NN; public string VN; public string GebStr; public string Name;
+}
+public static class BmpNamen {
+    // klein, Umlaute als ae/oe/ue (MO speichert z. B. "Guenther"), sz als ss, sonstige Akzente weg
+    public static string Norm(string s) {
+        s = (s ?? "").ToLowerInvariant().Replace(((char)0xE4).ToString(), "ae").Replace(((char)0xF6).ToString(), "oe").Replace(((char)0xFC).ToString(), "ue").Replace(((char)0xDF).ToString(), "ss")
+            .Normalize(NormalizationForm.FormD);
+        StringBuilder sb = new StringBuilder(s.Length);
+        foreach (char c in s) if (CharUnicodeInfo.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark) sb.Append(c);
+        return sb.ToString();
+    }
+    public static string[] Woerter(string s) {
+        List<string> r = new List<string>(); StringBuilder w = new StringBuilder();
+        foreach (char c in Norm(s)) { if (char.IsLetter(c)) w.Append(c); else if (w.Length > 0) { r.Add(w.ToString()); w.Clear(); } }
+        if (w.Length > 0) r.Add(w.ToString());
+        return r.ToArray();
+    }
+    static readonly string[] Titel = { "dr", "med", "prof", "dipl", "pd", "kollege", "kollegin", "fachaerztin", "fachaerzt", "facharzt" };
+    static readonly string[] Praxiswort = { "praxis", "arzt", "aerzt", "diabetolog", "allgemeinmedizin", "internist" };
+    static bool IstPraxiswort(string s) { foreach (string p in Praxiswort) if (s.Contains(p)) return true; return false; }
+    // Arzt statt Patient: Titel direkt davor (bis 3 Woerter), oder Praxis-/Arzt-Wort bis 3 Woerter davor
+    // oder danach (Briefkopf "Diabetologische Gemeinschaftspraxis ... Gerald Schade Diabetologie")
+    static bool Arzt(string[] w, int start, int ende) {
+        for (int i = start - 1; i >= 0 && i >= start - 3; i--) if (Array.IndexOf(Titel, w[i]) >= 0 || IstPraxiswort(w[i])) return true;
+        for (int i = ende + 1; i < w.Length && i <= ende + 3; i++) if (IstPraxiswort(w[i])) return true;
+        return false;
+    }
+    public static List<BmpPat> Liste = new List<BmpPat>();
+    public static void Neu() { Liste = new List<BmpPat>(); }
+    public static void Add(int id, string nn, string vn, string geb) {
+        string[] n = Woerter(nn), v = Woerter(vn);
+        if (n.Length == 0 || v.Length == 0) return;
+        BmpPat p = new BmpPat(); p.Id = id; p.NN = n; p.VN = v[0]; p.GebStr = geb ?? ""; p.Name = nn + ", " + vn;
+        Liste.Add(p);
+    }
+    // Patienten, deren Nachname (alle Woerter hintereinander) und erster Vorname im Text dicht beieinander
+    // stehen: "Vorname Nachname", "Vorname Zweitname Nachname", "Nachname Vorname", "Nachname, Vorname"
+    public static BmpPat[] Finde(string text) {
+        string[] w = Woerter(text);
+        Dictionary<string, List<int>> pos = new Dictionary<string, List<int>>();
+        for (int i = 0; i < w.Length; i++) { List<int> l; if (!pos.TryGetValue(w[i], out l)) { l = new List<int>(); pos[w[i]] = l; } l.Add(i); }
+        List<BmpPat> r = new List<BmpPat>();
+        foreach (BmpPat p in Liste) {
+            List<int> la, lv;
+            if (!pos.TryGetValue(p.NN[0], out la) || !pos.TryGetValue(p.VN, out lv)) continue;
+            int n = p.NN.Length; bool ok = false;
+            foreach (int a in la) {
+                bool ganz = true;
+                for (int k = 1; k < n; k++) if (a + k >= w.Length || w[a + k] != p.NN[k]) { ganz = false; break; }
+                if (!ganz) continue;
+                foreach (int v in lv) {
+                    if (!((v < a && a - v <= 2) || (v >= a + n && v - (a + n) <= 1))) continue;
+                    if (Arzt(w, Math.Min(v, a), Math.Max(v, a + n - 1))) continue;   // "Dr. med. Vorname Nachname" = Arzt, kein Patient
+                    ok = true; break;
+                }
+                if (ok) break;
+            }
+            if (ok) r.Add(p);
+        }
+        return r.ToArray();
+    }
+}
+"@
+
+function MO-Patientenliste {
+    # alle Patienten in [BmpNamen]::Liste laden, 5 Minuten zwischengespeichert
+    if ($script:PatListeZeit -and ((Get-Date) - $script:PatListeZeit).TotalMinutes -lt 5) { return }
+    $c = MO-Verbindung
+    try {
+        $cmd = $c.CreateCommand()
+        $cmd.CommandText = "SELECT FSurogat, FNachname, FVorname, FGeburtsdatum FROM patstamm WHERE FNachname<>'' AND FVorname<>''"
+        $r = $cmd.ExecuteReader()
+        [BmpNamen]::Neu()
+        while ($r.Read()) { [BmpNamen]::Add([int]$r.GetValue(0), "$($r.GetValue(1))", "$($r.GetValue(2))", "$($r.GetValue(3))") }
+        $script:PatListeZeit = Get-Date
+    } finally { $c.Close(); $c.Dispose() }
+}
+
+function Finde-Patienten([string]$text) {
+    # @(@{Id; Name; Geb}) der im Text genannten Patienten
+    $r = @()
+    foreach ($p in [BmpNamen]::Finde($text)) { $r += @{ Id = $p.Id; Name = $p.Name; Geb = (MO-Datum $p.GebStr) } }
+    return ,$r
+}
+
+function Filtere-NachGeburtsdatum($kand, [string]$text) {
+    # stehen im Text Daten, die zum Geburtsdatum passen, nur diese Patienten behalten.
+    # Formen: 1.2.61, 01.02.1961, 010261, 01021961, 1961-02-01
+    if ($kand.Count -le 1) { return ,$kand }
+    $daten = @()   # je Fund @(Tag, Monat, Jahr) mit 2- oder 4-stelligem Jahr
+    foreach ($m in [regex]::Matches($text, '(?<!\d)(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4}|\d{2})(?!\d)')) { $daten += ,@($m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value) }
+    foreach ($m in [regex]::Matches($text, '(?<!\d)(\d{2})(\d{2})(\d{4}|\d{2})(?!\d)'))                 { $daten += ,@($m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value) }
+    foreach ($m in [regex]::Matches($text, '(?<!\d)(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)'))                 { $daten += ,@($m.Groups[3].Value, $m.Groups[2].Value, $m.Groups[1].Value) }
+    $passend = @($kand | Where-Object {
+        $g = $_.Geb
+        $g -and @($daten | Where-Object {
+            [int]$_[0] -eq $g.Day -and [int]$_[1] -eq $g.Month -and
+            ($(if ($_[2].Length -eq 4) { [int]$_[2] -eq $g.Year } else { [int]$_[2] -eq $g.Year % 100 }))
+        }).Count -gt 0
+    })
+    if ($passend.Count -gt 0) { return ,$passend }
+    return ,$kand
+}
+
+function Hat-Duplikat-InDok([int]$patId, [string]$pfad) {
+    # liegt eine inhaltsgleiche Datei schon in P:\dok\<Pat_id>\ ? (erst Groesse, dann SHA-1; nur oberste Ebene)
+    if ([string]::IsNullOrEmpty($pfad) -or -not (Test-Path -LiteralPath $pfad)) { return $false }
+    $ordner = Join-Path $DokOrdner $patId
+    if (-not (Test-Path -LiteralPath $ordner)) { return $false }
+    $laenge = (Get-Item -LiteralPath $pfad).Length
+    $gleich = @(Get-ChildItem -LiteralPath $ordner -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -eq $laenge })
+    if ($gleich.Count -eq 0) { return $false }
+    $h = SHA1-Datei $pfad
+    foreach ($g in $gleich) { if ((SHA1-Datei $g.FullName) -eq $h) { return $true } }
+    return $false
+}
+
+function SHA1-Datei([string]$pfad) {
+    # ohne Get-FileHash (fehlt je nach Modulpfad)
+    $sha = [System.Security.Cryptography.SHA1]::Create()
+    $s = [System.IO.File]::OpenRead($pfad)
+    try { return [BitConverter]::ToString($sha.ComputeHash($s)) } finally { $s.Dispose(); $sha.Dispose() }
+}
+
+function Bestimme-Patient([string]$dateiname, [string]$text, [string]$pfad = "") {
+    # Patient aus Dateiname und PDF-Text; $null, wenn keiner, mehrere oder widerspruechlich.
+    # Gleichnamige: 1. Geburtsdatum im PDF-Text und/oder Dateinamen (Widerspruch = nichts tippen),
+    # 2. gleiche Datei schon in P:\dok\<Pat_id>, 3. der in MO offene Patient, 4. alle mit gleichem Geburtsdatum
+    MO-Patientenliste
+    $ausName = Finde-Patienten $dateiname
+    $ausText = Finde-Patienten $text
+    $beschr = { param($k) ($k | ForEach-Object { "$($_.Name) ($($_.Id))" }) -join "; " }
+    if ($ausName.Count -gt 0 -and $ausText.Count -gt 0) {
+        $kand = @($ausName | Where-Object { $id = $_.Id; @($ausText | Where-Object { $_.Id -eq $id }).Count -gt 0 })
+        $quelle = "Dateiname und PDF"
+        if ($kand.Count -eq 0) {
+            [console]::Beep(500, 300)
+            Log "ACHTUNG: Dateiname passt zu $(& $beschr $ausName), PDF-Inhalt zu $(& $beschr $ausText) - nichts getippt!"
+            return $null
+        }
+    } elseif ($ausName.Count -gt 0) { $kand = $ausName; $quelle = "Dateiname" }
+    elseif ($ausText.Count -gt 0)   { $kand = $ausText; $quelle = "PDF" }
+    else { Log "Kein Patient aus patstamm im Dateinamen oder PDF gefunden."; return $null }
+    if ($kand.Count -gt 1) {
+        # Geburtsdatum im PDF-Text und im Dateinamen; widersprechen sie sich, nichts tippen
+        $kt = Filtere-NachGeburtsdatum $kand $text
+        $kn = Filtere-NachGeburtsdatum $kand $dateiname
+        $tNeu = $kt.Count -lt $kand.Count; $nNeu = $kn.Count -lt $kand.Count
+        if ($tNeu -and $nNeu) {
+            $k = @($kt | Where-Object { $id = $_.Id; @($kn | Where-Object { $_.Id -eq $id }).Count -gt 0 })
+            if ($k.Count -eq 0) {
+                [console]::Beep(500, 300)
+                Log "ACHTUNG: Geburtsdatum im PDF passt zu $(& $beschr $kt), im Dateinamen zu $(& $beschr $kn) - nichts getippt!"
+                return $null
+            }
+            $kand = $k; $quelle += ", Geburtsdatum im PDF und Dateinamen"
+        } elseif ($tNeu) { $kand = $kt; $quelle += ", Geburtsdatum im PDF" }
+        elseif ($nNeu)   { $kand = $kn; $quelle += ", Geburtsdatum im Dateinamen" }
+    }
+    if ($kand.Count -gt 1) {
+        $k = @($kand | Where-Object { try { Hat-Duplikat-InDok $_.Id $pfad } catch { $false } })
+        if ($k.Count -ge 1 -and $k.Count -lt $kand.Count) { $kand = $k; $quelle += ", gleiche Datei in $DokOrdner" }
+    }
+    if ($kand.Count -gt 1) {
+        $mo = MO-OffeneId
+        $offen = @($kand | Where-Object { $_.Id -eq $mo })
+        if ($offen.Count -eq 1) { $kand = $offen; $quelle += ", in MO offen" }
+    }
+    if ($kand.Count -gt 1) {
+        # z. B. Doppelanlage derselben Person: fuers Eintippen zaehlt nur das Geburtsdatum
+        $gebs = @($kand | ForEach-Object { if ($_.Geb) { $_.Geb.ToString('yyyyMMdd') } else { '' } } | Select-Object -Unique)
+        if ($gebs.Count -ne 1 -or $gebs[0] -eq '') { Log "Mehrere passende Patienten ($quelle): $(& $beschr $kand) - bitte einen davon in MO oeffnen."; return $null }
+        $quelle += ", alle mit gleichem Geburtsdatum"
+    }
+    $wahl = $kand[0]
+    if (-not $wahl.Geb) { Log "Kein Geburtsdatum bei $($wahl.Name) ($($wahl.Id))."; return $null }
+    return @{ Id = $wahl.Id; Name = $wahl.Name; Geb = $wahl.Geb; Quelle = $quelle }
+}
+
+function Zugangs-Adressen($daten) {
+    # Adressen aus QR-Codes (zuerst) und Text, die zu Bildern/Befunden fuehren; easyRadiology-Wallet
+    # nur, wenn kein ViewCode/ViewExam dabei ist (fuehrt zu denselben Bildern)
+    $alle = @(@($daten.qr) + @($daten.text_urls) | Where-Object { $_ -match '^https?://' } | Select-Object -Unique)
+    $gut = @($alle | Where-Object { $u = $_; @($ZugangsMuster | Where-Object { $u -match $_ }).Count -gt 0 })
+    if (@($gut | Where-Object { $_ -match 'easyradiology\.(net|de)/(ViewCode/|ViewExam#|[^/]+#)' }).Count -gt 0) {
+        $gut = @($gut | Where-Object { $_ -notmatch 'easyradiology\.(net|de)/wallet/' })
+    }
+    if ($gut.Count -eq 0) {
+        # unbekanntes Portal: QR-Code-Adressen, die mehr als eine Startseite sind
+        $gut = @(@($daten.qr) | Where-Object { $_ -match '^https?://[^/]+/.{6,}' } | Select-Object -Unique)
+    }
+    return ,$gut
+}
+
+function Finde-Python {
+    if ($null -ne $script:Python) { return $script:Python }
+    $script:Python = ""
+    foreach ($n in "python.exe", "py.exe") {
+        $c = Get-Command $n -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($c -and $c.Source -notmatch 'WindowsApps') { $script:Python = $c.Source; break }   # WindowsApps = nur Store-Verknuepfung
+    }
+    if ($script:Python -eq "") { Log "Hinweis: kein Python gefunden - $RadiologieOrdner wird nicht abgearbeitet." }
+    return $script:Python
+}
+
+function Verarbeite-Radiologieordner {
+    # hoechstens einmal pro Minute
+    if (((Get-Date) - $script:letzteRadiologie).TotalSeconds -lt 60) { return }
+    $script:letzteRadiologie = Get-Date
+    if ([string]::IsNullOrEmpty($RadiologieOrdner) -or -not (Test-Path -LiteralPath $RadiologieOrdner)) { return }
+    $dateien = @(Get-ChildItem -LiteralPath $RadiologieOrdner -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Extension -match '^\.(pdf|png|jpe?g|tiff?)$' -and $_.LastWriteTime -lt (Get-Date).AddSeconds(-5) } |
+        Sort-Object LastWriteTime)
+    if ($dateien.Count -eq 0) { return }
+    $py = Finde-Python
+    if (-not $py) { return }
+    $leser = Join-Path $PSScriptRoot "radiologie_lesen.py"   # NVerb kopiert es mit nach %APPDATA%\BMP-Scanner
+    if (-not (Test-Path -LiteralPath $leser)) { $leser = Join-Path $GemeinsamerOrdner "radiologie_lesen.py" }
+    if (-not (Test-Path -LiteralPath $leser)) { Log "Hinweis: radiologie_lesen.py fehlt - $RadiologieOrdner wird nicht abgearbeitet."; return }
+    $erledigt = Join-Path $RadiologieOrdner "erledigt"
+    foreach ($f in $dateien) {
+        # erst verschieben (gelingt nicht, solange die Datei noch geschrieben wird), damit sie nie zweimal geoeffnet wird
+        try {
+            if (-not (Test-Path -LiteralPath $erledigt)) { New-Item -ItemType Directory -Path $erledigt -Force | Out-Null }
+            $ziel = Join-Path $erledigt $f.Name
+            if (Test-Path -LiteralPath $ziel) { $ziel = Join-Path $erledigt ("{0}_{1:yyyy-MM-dd_HH-mm-ss}{2}" -f $f.BaseName, (Get-Date), $f.Extension) }
+            Move-Item -LiteralPath $f.FullName -Destination $ziel -ErrorAction Stop
+        } catch { continue }   # gesperrt: naechste Minute
+        Log "Zugangsschreiben: $($f.Name)"
+        try {
+            $json = & $py $leser $ziel
+            $daten = $json | ConvertFrom-Json
+            if ($daten.fehler) { Log "  Datei nicht lesbar: $($daten.fehler)"; [console]::Beep(500, 300); continue }
+            $adressen = Zugangs-Adressen $daten
+            if ($adressen.Count -eq 0) { Log "  Keine Portaladresse gefunden (liegt in $erledigt)."; [console]::Beep(500, 300); continue }
+            $pat = $null
+            try { $pat = Bestimme-Patient $f.BaseName $daten.text $ziel } catch { Log "  Patient nicht ermittelbar ($($_.Exception.Message))" }
+            foreach ($u in $adressen) { Oeffne-Portal $u $false $pat }
+        } catch { Log "  Fehler: $($_.Exception.Message)" }
+    }
 }
 
 function Verarbeite([string]$daten) {
@@ -275,6 +861,8 @@ function Verarbeite([string]$daten) {
         }
         $script:letzterPlan = $xml; $script:letzterPlanZeit = Get-Date
         Speichere-BMP $xml
+    } elseif ($daten -match '^https?://\S+$') {
+        Oeffne-Portal $daten
     } elseif ($KurzcodesTippen) {
         Tippe-Text $daten
         Log "Barcode getippt: $daten"
@@ -285,13 +873,51 @@ function Verarbeite([string]$daten) {
 $Host.UI.RawUI.WindowTitle = "BMP-Scanner (nicht schliessen)"
 $script:letzterPlan = ""; $script:letzterPlanZeit = Get-Date "2000-01-01"
 $script:letztesAufraeumen = Get-Date "2000-01-01"
+$script:letzteUrl = ""; $script:letzteUrlZeit = Get-Date "2000-01-01"
+$script:MoTreiber = $null
+$script:letzteRadiologie = Get-Date "2000-01-01"
+$script:PatListeZeit = $null
+$script:Python = $null
 $script:bekannt = $null   # Dateinamen in P:\BMP beim letzten Aufraeumen (erkennt aus alt zurueckgeholte Dateien)
 Log "BMP-Scanner gestartet. Zielordner: $Ordner (sonst $Netzordner)"
+
+function Richte-RadiologieOrdnerEin {
+    # fuer neue PCs: Ordner anlegen und Desktop-Verknuepfung "Radiologie", falls noch keine Verknuepfung auf den Ordner da ist
+    if ([string]::IsNullOrEmpty($RadiologieOrdner)) { return }
+    if (-not (Test-Path -LiteralPath $RadiologieOrdner)) {
+        New-Item -ItemType Directory -Path $RadiologieOrdner -Force | Out-Null
+        Log "Ordner $RadiologieOrdner angelegt (dort gespeicherte Zugangsschreiben werden jede Minute geoeffnet)."
+    }
+    $wsh = New-Object -ComObject WScript.Shell
+    $ziel = $RadiologieOrdner.TrimEnd('\')
+    foreach ($d in @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('CommonDesktopDirectory'))) {
+        if (-not $d -or -not (Test-Path -LiteralPath $d)) { continue }
+        foreach ($l in @(Get-ChildItem -LiteralPath $d -Filter *.lnk -File -ErrorAction SilentlyContinue)) {
+            try { if ($wsh.CreateShortcut($l.FullName).TargetPath.TrimEnd('\') -ieq $ziel) { return } } catch {}
+        }
+    }
+    $desk = [Environment]::GetFolderPath('Desktop')
+    if (-not $desk -or -not (Test-Path -LiteralPath $desk)) { return }
+    $pfad = Join-Path $desk "Radiologie.lnk"
+    if (Test-Path -LiteralPath $pfad) { $pfad = Join-Path $desk "Radiologie-Zugangsschreiben.lnk" }
+    $lk = $wsh.CreateShortcut($pfad)
+    $lk.TargetPath = $ziel
+    $lk.Description = "Radiologie-Zugangsschreiben hier speichern: der BMP-Scanner oeffnet sie innerhalb einer Minute im Browser"
+    $lk.Save()
+    Log "Desktop-Verknuepfung $(Split-Path $pfad -Leaf) auf $ziel angelegt."
+}
+try { Richte-RadiologieOrdnerEin } catch { Log "Hinweis: Radiologie-Ordner/Verknuepfung nicht eingerichtet ($($_.Exception.Message))" }
 
 while ($true) {
     $com = Finde-ScannerPort
     Aufraeumen
-    if (-not $com) { Setze-Status "warte" "wartet auf Scanner"; Log "Kein Honeywell-Scanner im COM-Modus gefunden - neuer Versuch in 5 s ..."; Start-Sleep 5; continue }
+    try { Verarbeite-Radiologieordner } catch { Log "Fehler im Radiologie-Ordner: $($_.Exception.Message)" }
+    if (-not $com) {
+        # nur einmal melden (ohne Scanner, z. B. ANMH, laeuft das Skript nur fuer den Radiologie-Ordner)
+        if (-not $script:keinScannerGemeldet) { Log "Kein Honeywell-Scanner im COM-Modus gefunden - suche alle 5 s weiter; $RadiologieOrdner wird trotzdem abgearbeitet."; $script:keinScannerGemeldet = $true }
+        Setze-Status "warte" "wartet auf Scanner"; Start-Sleep 5; continue
+    }
+    $script:keinScannerGemeldet = $false
 
     $sp = New-Object System.IO.Ports.SerialPort $com, 115200, ([System.IO.Ports.Parity]::None), 8, ([System.IO.Ports.StopBits]::One)
     $sp.Encoding = $Latin1
@@ -315,6 +941,8 @@ while ($true) {
                 try { Verarbeite $teil } catch { Log "Fehler: $($_.Exception.Message)" }
             }
             Aufraeumen
+            # nur wenn gerade kein Scan hereinkommt
+            if ($puffer.Length -eq 0) { try { Verarbeite-Radiologieordner } catch { Log "Fehler im Radiologie-Ordner: $($_.Exception.Message)" } }
             Start-Sleep -Milliseconds 50
         }
     } catch {
